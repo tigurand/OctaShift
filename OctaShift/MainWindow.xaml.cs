@@ -741,6 +741,10 @@ namespace OctaShift
             {
                 workingEvents = MergeTracksOnly(workingEvents, original.DeltaTicksPerQuarterNote);
             }
+            else
+            {
+                workingEvents = MidiTrackInspector.SplitTracksByChannel(workingEvents);
+            }
 
             if (MergeChannelsCheck.IsChecked == true)
             {

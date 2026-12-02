@@ -60,18 +60,19 @@ namespace OctaShift
         }
 
         /// <summary>
-        /// Advanced mode: applies the configured strategy to each track separately.
-        /// Must run while the original track layout still exists (before merging).
-        /// Tracks without a matching rule are governed by <see cref="AdvancedSimplifyConfig.UnmatchedStrategy"/>.
+        /// Advanced mode: applies the configured strategy to each part of the file separately.
+        /// A part is a track, except in a file that keeps every instrument in one track, where
+        /// each channel becomes its own part. Must run while the original track layout still
+        /// exists (before merging). Parts without a matching rule are governed by
+        /// <see cref="AdvancedSimplifyConfig.UnmatchedStrategy"/>.
         /// </summary>
         public static void ApplyPerTrack(MidiEventCollection events, AdvancedSimplifyConfig config)
         {
             if (config == null) return;
 
-            for (int t = 0; t < events.Tracks; t++)
+            foreach (MidiTrackPart part in MidiTrackInspector.EnumerateParts(events))
             {
-                string? trackName = MidiTrackInspector.GetTrackName(events[t]);
-                TrackSimplifyRule? rule = config.FindRule(trackName, t);
+                TrackSimplifyRule? rule = config.FindRule(part.Name, part.TrackIndex);
 
                 NoteKeepStrategy strategy = rule != null ? rule.Strategy : config.UnmatchedStrategy;
                 int limit = rule != null ? rule.Limit : AdvancedSimplifyConfig.DefaultLimit;
@@ -79,18 +80,19 @@ namespace OctaShift
                 if (strategy == NoteKeepStrategy.Off || limit <= 0)
                     continue;
 
-                ApplyToTrack(events, t, strategy, limit);
+                ApplyToPart(events, part, strategy, limit);
             }
         }
 
-        private static void ApplyToTrack(MidiEventCollection events, int track, NoteKeepStrategy strategy, int limit)
+        private static void ApplyToPart(MidiEventCollection events, MidiTrackPart part, NoteKeepStrategy strategy, int limit)
         {
+            int track = part.TrackIndex;
             var noteOns = new List<NoteOnEvent>();
 
             foreach (var ev in events[track])
             {
-                if (ev is NoteOnEvent on && on.Channel != 10 && on.Velocity > 0)
-                    noteOns.Add(on);
+                if (MidiTrackInspector.IsManagedNote(ev, part.Channel))
+                    noteOns.Add((NoteOnEvent)ev);
             }
 
             if (strategy == NoteKeepStrategy.Exclude)

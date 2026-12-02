@@ -34,7 +34,7 @@
                 <Button.ToolTip>
                     <TextBlock MaxWidth="460"
                                TextWrapping="Wrap"
-                               Text="Choose how notes that start at the exact same time are limited inside each track.&#10;&#10;Default: keeps the usual low/middle/high spread.&#10;Lowest: keeps the lowest notes (e.g. power chords).&#10;Highest: keeps the top notes.&#10;Exclude: drops every note of this track.&#10;&#10;This is applied per track before tracks are merged, so every other conversion option still applies afterwards. Percussion tracks are ignored. In the combined view, rules are stored by track name and apply to every queued file that has a track with that name; unnamed tracks must be configured per file." />
+                               Text="Choose how notes that start at the exact same time are limited inside each track.&#10;&#10;Default: keeps the usual low/middle/high spread.&#10;Lowest: keeps the lowest notes (e.g. power chords).&#10;Highest: keeps the top notes.&#10;Exclude: drops every note of this track.&#10;&#10;This is applied per track before tracks are merged, so every other conversion option still applies afterwards. Percussion tracks are ignored. A file that keeps every instrument in a single track is listed per channel, named after the instrument played on that channel. In the combined view, rules are stored by track name and apply to every queued file that has a track with that name; unnamed tracks must be configured per file." />
                 </Button.ToolTip>
             </Button>
         </StackPanel>

@@ -336,40 +336,240 @@ namespace OctaShift
         }
     }
 
+    /// <summary>
+    /// One configurable unit of a MIDI file: a whole track, or a single channel of a track
+    /// when the file keeps every instrument in one track.
+    /// </summary>
+    internal readonly struct MidiTrackPart
+    {
+        public MidiTrackPart(int trackIndex, int channel, string? name)
+        {
+            TrackIndex = trackIndex;
+            Channel = channel;
+            Name = name;
+        }
+
+        public int TrackIndex { get; }
+
+        /// <summary>1-based MIDI channel, or 0 when the part is the whole track.</summary>
+        public int Channel { get; }
+
+        public string? Name { get; }
+    }
+
     internal static class MidiTrackInspector
     {
+        internal const int PercussionChannel = 10;
+
         /// <summary>
-        /// Lists the non-percussion tracks of a MIDI file together with the configuration
+        /// Splits a collection into the units the per-track limit works on. A file that keeps
+        /// all of its notes in one track (the usual format 0 layout) would otherwise show up
+        /// as a single track, so that one track is opened up into a part per channel.
+        /// </summary>
+        public static List<MidiTrackPart> EnumerateParts(MidiEventCollection events)
+        {
+            var parts = new List<MidiTrackPart>();
+
+            if (events == null)
+                return parts;
+
+            var trackChannels = new List<List<int>>(events.Tracks);
+            int playableTracks = 0;
+            int onlyPlayableTrack = -1;
+
+            for (int t = 0; t < events.Tracks; t++)
+            {
+                List<int> channels = GetPlayableChannels(events[t]);
+                trackChannels.Add(channels);
+
+                if (channels.Count > 0)
+                {
+                    playableTracks++;
+                    onlyPlayableTrack = t;
+                }
+            }
+
+            bool splitByChannel = playableTracks == 1 && trackChannels[onlyPlayableTrack].Count > 1;
+
+            for (int t = 0; t < events.Tracks; t++)
+            {
+                if (splitByChannel && t == onlyPlayableTrack)
+                {
+                    foreach (int channel in trackChannels[t])
+                        parts.Add(new MidiTrackPart(t, channel, GetChannelName(events[t], channel)));
+                }
+                else
+                {
+                    parts.Add(new MidiTrackPart(t, 0, GetTrackName(events[t])));
+                }
+            }
+
+            return parts;
+        }
+
+        /// <summary>
+        /// Rewrites a collection whose music sits in one track into one track per channel, the
+        /// way a sequencer lays out a format 0 file. Collections that already use several tracks
+        /// are returned unchanged. Tempo, key and time signature events stay with the first
+        /// written track, and every channel keeps its own program changes.
+        /// </summary>
+        public static MidiEventCollection SplitTracksByChannel(MidiEventCollection source)
+        {
+            if (source == null)
+                return source!;
+
+            var channelParts = EnumerateParts(source).Where(p => p.Channel > 0).ToList();
+
+            if (channelParts.Count == 0)
+                return source;
+
+            var splitTracks = new HashSet<int>(channelParts.Select(p => p.TrackIndex));
+
+            // Several tracks mean one track per channel already, which is a format 1 file.
+            var split = new MidiEventCollection(1, source.DeltaTicksPerQuarterNote);
+
+            for (int t = 0; t < source.Tracks; t++)
+            {
+                if (splitTracks.Contains(t))
+                    continue;
+
+                IList<MidiEvent> copy = split.AddTrack();
+
+                foreach (var ev in source[t])
+                    copy.Add(ev);
+            }
+
+            bool globalEventsWritten = false;
+
+            foreach (int track in splitTracks.OrderBy(t => t))
+            {
+                var byChannel = new SortedDictionary<int, IList<MidiEvent>>();
+                var globalEvents = new List<MidiEvent>();
+
+                foreach (var ev in source[track])
+                {
+                    if (TryGetChannel(ev, out int channel))
+                    {
+                        if (!byChannel.TryGetValue(channel, out IList<MidiEvent>? channelEvents))
+                        {
+                            channelEvents = new List<MidiEvent>();
+                            byChannel[channel] = channelEvents;
+                        }
+
+                        channelEvents.Add(ev);
+                    }
+                    else if (ev is MetaEvent meta)
+                    {
+                        // RebuildCleanMidi writes a fresh end-of-track event for every track.
+                        if (meta.MetaEventType != MetaEventType.EndTrack)
+                            globalEvents.Add(ev);
+                    }
+                    else
+                    {
+                        globalEvents.Add(ev);
+                    }
+                }
+
+                foreach (var pair in byChannel)
+                {
+                    IList<MidiEvent> part = split.AddTrack();
+
+                    part.Add(new TextEvent(
+                        GetPartName(source[track], pair.Key),
+                        MetaEventType.SequenceTrackName,
+                        0));
+
+                    if (!globalEventsWritten)
+                    {
+                        globalEventsWritten = true;
+
+                        foreach (var ev in globalEvents.OrderBy(e => e.AbsoluteTime))
+                            part.Add(ev);
+                    }
+
+                    foreach (var ev in pair.Value.OrderBy(e => e.AbsoluteTime))
+                        part.Add(ev);
+                }
+            }
+
+            return split;
+        }
+
+        private static bool TryGetChannel(MidiEvent midiEvent, out int channel)
+        {
+            switch (midiEvent)
+            {
+                case NoteEvent note:
+                    channel = note.Channel;
+                    return true;
+                case PatchChangeEvent patch:
+                    channel = patch.Channel;
+                    return true;
+                case ControlChangeEvent control:
+                    channel = control.Channel;
+                    return true;
+                case PitchWheelChangeEvent wheel:
+                    channel = wheel.Channel;
+                    return true;
+                case ChannelAfterTouchEvent afterTouch:
+                    channel = afterTouch.Channel;
+                    return true;
+                default:
+                    channel = 0;
+                    return false;
+            }
+        }
+
+        private static string GetPartName(IEnumerable<MidiEvent> trackEvents, int channel)
+        {
+            return channel == PercussionChannel
+                ? $"Percussion (ch {channel})"
+                : GetChannelName(trackEvents, channel);
+        }
+
+        /// <summary>
+        /// True when the event is a note-on that belongs to <paramref name="channel"/>
+        /// (0 matches every channel). Percussion and note-ons with zero velocity never count.
+        /// </summary>
+        public static bool IsManagedNote(MidiEvent midiEvent, int channel)
+        {
+            return midiEvent is NoteOnEvent on &&
+                   on.Velocity > 0 &&
+                   on.Channel != PercussionChannel &&
+                   (channel == 0 || on.Channel == channel);
+        }
+
+        /// <summary>
+        /// Lists the playable parts of a MIDI file together with the configuration
         /// that currently applies to each of them.
         /// </summary>
         public static List<TrackSimplifyRow> Inspect(string path, AdvancedSimplifyConfig config, out int skippedTracks)
         {
-            var rows = new List<TrackSimplifyRow>();
             var midi = new MidiFile(path, false);
+            return BuildRows(midi.Events, config, out skippedTracks);
+        }
 
+        private static List<TrackSimplifyRow> BuildRows(
+            MidiEventCollection events, AdvancedSimplifyConfig config, out int skippedTracks)
+        {
+            var rows = new List<TrackSimplifyRow>();
             skippedTracks = 0;
 
-            for (int t = 0; t < midi.Events.Tracks; t++)
+            foreach (MidiTrackPart part in EnumerateParts(events))
             {
-                string? trackName = null;
                 var noteOns = new List<NoteOnEvent>();
 
-                foreach (var ev in midi.Events[t])
+                foreach (var ev in events[part.TrackIndex])
                 {
-                    if (trackName == null &&
-                        ev is TextEvent text &&
-                        text.MetaEventType == MetaEventType.SequenceTrackName)
-                    {
-                        trackName = text.Text;
-                    }
-
-                    if (ev is NoteOnEvent on && on.Channel != 10 && on.Velocity > 0)
-                        noteOns.Add(on);
+                    if (IsManagedNote(ev, part.Channel))
+                        noteOns.Add((NoteOnEvent)ev);
                 }
 
                 if (noteOns.Count == 0)
                 {
-                    skippedTracks++;
+                    if (part.Channel == 0)
+                        skippedTracks++;
+
                     continue;
                 }
 
@@ -382,9 +582,9 @@ namespace OctaShift
                 string channels = string.Join(", ",
                     noteOns.Select(n => n.Channel).Distinct().OrderBy(c => c));
 
-                var row = new TrackSimplifyRow(t, trackName, channels, maxSimultaneous);
+                var row = new TrackSimplifyRow(part.TrackIndex, part.Name, channels, maxSimultaneous);
 
-                var rule = config.FindRule(trackName, t);
+                var rule = config.FindRule(part.Name, part.TrackIndex);
 
                 if (rule != null)
                 {
@@ -512,6 +712,109 @@ namespace OctaShift
             }
 
             return null;
+        }
+
+        private static List<int> GetPlayableChannels(IEnumerable<MidiEvent> trackEvents)
+        {
+            var channels = new SortedSet<int>();
+
+            foreach (var ev in trackEvents)
+            {
+                if (IsManagedNote(ev, 0))
+                    channels.Add(((NoteOnEvent)ev).Channel);
+            }
+
+            return channels.ToList();
+        }
+
+        /// <summary>
+        /// Names a channel of a single-track file. An instrument name meta event wins when the
+        /// file places one, otherwise the patch that carries most of the channel's notes is used.
+        /// The channel number is always part of the name, so two channels playing the same patch
+        /// stay distinguishable in the configuration list.
+        /// </summary>
+        private static string GetChannelName(IEnumerable<MidiEvent> trackEvents, int channel)
+        {
+            string? instrumentName = null;
+            int currentProgram = -1;
+            int programChannel = 0;
+
+            var noteCounts = new Dictionary<int, int>();
+            var programOrder = new List<int>();
+
+            foreach (var ev in trackEvents)
+            {
+                switch (ev)
+                {
+                    case PatchChangeEvent patch:
+                        programChannel = patch.Channel;
+
+                        if (patch.Channel == channel)
+                        {
+                            currentProgram = patch.Patch;
+
+                            if (!noteCounts.ContainsKey(currentProgram))
+                            {
+                                noteCounts[currentProgram] = 0;
+                                programOrder.Add(currentProgram);
+                            }
+                        }
+                        break;
+
+                    case NoteOnEvent on when on.Channel == channel && on.Velocity > 0:
+                        if (currentProgram >= 0)
+                            noteCounts[currentProgram]++;
+                        break;
+
+                    case TextEvent text when text.MetaEventType == MetaEventType.TrackInstrumentName:
+                        if (instrumentName == null && programChannel == channel)
+                        {
+                            string trimmed = (text.Text ?? string.Empty).Trim();
+
+                            if (trimmed.Length > 0)
+                                instrumentName = trimmed;
+                        }
+                        break;
+                }
+            }
+
+            if (instrumentName != null)
+                return $"{instrumentName} (ch {channel})";
+
+            int bestPatch = -1;
+            int bestNotes = 0;
+
+            foreach (int patch in programOrder)
+            {
+                int notes = noteCounts[patch];
+
+                if (notes > bestNotes)
+                {
+                    bestNotes = notes;
+                    bestPatch = patch;
+                }
+            }
+
+            if (bestPatch < 0)
+                return $"Channel {channel}";
+
+            string patchName = PrettyPatchName(PatchChangeEvent.GetPatchName(bestPatch));
+
+            return patchName.Length > 0
+                ? $"{patchName} (ch {channel})"
+                : $"Channel {channel}";
+        }
+
+        private static string PrettyPatchName(string name)
+        {
+            string trimmed = (name ?? string.Empty).Trim();
+
+            int open = trimmed.IndexOf('(');
+
+            if (open > 0 && trimmed[open - 1] != ' ')
+                trimmed = trimmed.Insert(open, " ");
+
+            return trimmed;
         }
     }
 }
